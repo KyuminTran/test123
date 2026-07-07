@@ -1,0 +1,56 @@
+version: '3.8'
+services:
+  influx:
+    image: influxdb:2.7
+    restart: unless-stopped
+    environment:
+      - INFLUXDB_ADMIN_USER=admin
+      - INFLUXDB_ADMIN_PASSWORD=admin
+    ports:
+      - '8086:8086'
+    volumes:
+      - influx-data:/var/lib/influxdb2
+
+  postgres:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=test123
+    ports:
+      - '5432:5432'
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    environment:
+      - INFLUX_URL=http://influx:8086
+      - INFLUX_TOKEN=changeme
+      - INFLUX_ORG=my-org
+      - INFLUX_BUCKET=metrics
+      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/test123
+    ports:
+      - '8000:8000'
+    depends_on:
+      - influx
+      - postgres
+
+  frontend:
+    image: node:20-alpine
+    working_dir: /app
+    volumes:
+      - ./frontend:/app
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+    ports:
+      - '5173:5173'
+    depends_on:
+      - backend
+
+volumes:
+  influx-data: {}
+  pg-data: {}

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, Query
 from typing import Optional
-from app.influx_client import query_metrics_flux
+from app.influx_client import query_influx_v3_sql, _normalize_sql_result, BUCKET
 
 router = APIRouter()
 
@@ -10,22 +10,117 @@ SERVERS = [
     {"id": "srv-2", "name": "server-2", "ip": "10.0.0.2"},
 ]
 
+
+def _parse_start_to_sql(start: str) -> str:
+    """Convert start shorthand like '-1h' or '-30m' into SQL expression like
+    "now() - interval '1 hour'". If the input doesn't match, return it verbatim.
+    """
+    if not start:
+        return "now() - interval '1 hour'"
+    s = start.strip()
+    if s.startswith("-"):
+        # formats: -1h, -30m, -15s, -1d
+        import re
+        m = re.match(r"-\s*(\d+)\s*([smhd])$", s)
+        if m:
+            n = int(m.group(1))
+            unit = m.group(2)
+            unit_map = {"s": "second", "m": "minute", "h": "hour", "d": "day"}
+            u = unit_map.get(unit, "minute")
+            # singular or plural handled by SQL string (e.g. '1 minute')
+            return f"now() - interval '{n} {u}'"
+    # otherwise, assume the caller provided a valid SQL-date expression or absolute timestamp
+    return s
+
+
+def _time_bucket_expr(interval: str) -> str:
+    """Return SQL expression to bucket time according to the provided interval string.
+
+    Supported interval forms: '1m', '5m', '1h', '1d'.
+
+    - For 1-minute buckets we use date_trunc('minute', time).
+    - For N-minute (N>1) we use epoch-floor expression that returns a timestamp.
+    """
+    if not interval:
+        interval = "1m"
+    interval = interval.strip()
+    # minute buckets
+    import re
+    m = re.match(r"(\d+)m$", interval)
+    if m:
+        n = int(m.group(1))
+        if n == 1:
+            return "date_trunc('minute', time) AS time"
+        seconds = n * 60
+        return f"TIMESTAMP 'epoch' + INTERVAL '1 second' * (FLOOR(EXTRACT(EPOCH FROM time)/{seconds}) * {seconds}) AS time"
+    # hour buckets
+    m = re.match(r"(\d+)h$", interval)
+    if m:
+        n = int(m.group(1))
+        if n == 1:
+            return "date_trunc('hour', time) AS time"
+        seconds = n * 3600
+        return f"TIMESTAMP 'epoch' + INTERVAL '1 second' * (FLOOR(EXTRACT(EPOCH FROM time)/{seconds}) * {seconds}) AS time"
+    # default to 1 minute
+    return "date_trunc('minute', time) AS time"
+
+
 @router.get("/servers")
 async def list_servers():
     return {"data": SERVERS}
 
+
 @router.get("/servers/{server_id}/metrics")
-async def get_metrics(server_id: str, start: Optional[str] = Query("-1h"), interval: Optional[str] = Query("1m")):
-    # Example Flux query; customize fields/tags to your Influx schema
-    flux = f'''
-from(bucket: "{BUCKET}")
-  |> range(start: {start})
-  |> filter(fn: (r) => r._measurement == "metrics" and r.server_id == "{server_id}")
-  |> aggregateWindow(every: {interval}, fn: mean)
-  |> yield(name: "mean")
-'''
+async def get_metrics(
+    server_id: str,
+    start: str = Query("-1h"),
+    interval: str = Query("1m"),
+    limit: int = Query(1000),
+):
+    # Build SQL query using date_trunc / epoch-floor bucket depending on interval
+    start_sql = _parse_start_to_sql(start)
+    time_expr = _time_bucket_expr(interval)
+
+    sql = f"""
+SELECT
+  {time_expr},
+  AVG(cpu_percent) AS cpu_percent,
+  AVG(mem_used) AS mem_used,
+  AVG(mem_total) AS mem_total,
+  AVG(disk_used) AS disk_used,
+  AVG(disk_total) AS disk_total,
+  AVG(net_rx) AS net_rx,
+  AVG(net_tx) AS net_tx
+FROM
+  {BUCKET}
+WHERE
+  server_id = '{server_id}' AND time >= {start_sql}
+GROUP BY
+  time
+ORDER BY
+  time
+LIMIT {limit};
+"""
     try:
-        data = query_metrics_flux(flux)
+        raw = query_influx_v3_sql(sql)
+        rows = _normalize_sql_result(raw)
+        # Ensure the time column is available under 'time' key (or 'minute')
+        normalized = []
+        for r in rows:
+            # prefer 'time' then 'minute' then '_time'
+            t = r.get('time') or r.get('minute') or r.get('_time')
+            obj = {
+                'time': t,
+                'cpu_percent': r.get('cpu_percent'),
+                'mem_used': r.get('mem_used'),
+                'mem_total': r.get('mem_total'),
+                'disk_used': r.get('disk_used'),
+                'disk_total': r.get('disk_total'),
+                'net_rx': r.get('net_rx'),
+                'net_tx': r.get('net_tx'),
+            }
+            normalized.append(obj)
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
-    return {"data": data}
+
+    return {"data": normalized}

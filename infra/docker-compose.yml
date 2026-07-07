@@ -29,7 +29,8 @@ services:
       dockerfile: backend/Dockerfile
     restart: unless-stopped
     environment:
-      - INFLUX_URL=http://influx:8086
+      - DEMO=true
+      - INFLUX_URL=http://influx:8181
       - INFLUX_TOKEN=changeme
       - INFLUX_ORG=my-org
       - INFLUX_BUCKET=metrics

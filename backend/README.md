@@ -1,11 +1,15 @@
-# Backend for test123
+# Backend for test123 (demo)
 
-FastAPI scaffold connecting to InfluxDB and a relational DB for metadata and alerts.
+This backend supports a DEMO mode so you can run the app locally without an InfluxDB or Postgres instance. Set the environment variable `DEMO=true` and the backend will return synthetic metrics and a simulated realtime stream.
 
-Structure:
-- app/main.py: FastAPI app and router registration
-- app/influx_client.py: small helper to query Influx using HTTP
-- app/api/v1: servers and auth routes (skeleton)
-- app/db: models (SQLAlchemy models placeholder)
+How to run the demo locally (using docker-compose):
 
-This is a scaffold for local development.
+1. In the repo root, ensure you're on branch `scaffold/influx-fastapi`.
+2. Start the services (the backend will run in DEMO mode):
+
+   DEMO=true docker compose -f infra/docker-compose.yml up --build
+
+3. Open the frontend at http://localhost:5173 and navigate to a server (e.g., /servers/srv-1).
+
+Notes:
+- If you want to run against a real InfluxDB 3 Core, unset DEMO or set DEMO=false and configure INFLUX_URL / INFLUX_TOKEN / INFLUX_BUCKET accordingly.

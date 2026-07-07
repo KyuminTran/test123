@@ -6,7 +6,7 @@ import math
 INFLUX_URL = os.getenv("INFLUX_URL", "http://influx:8181")
 INFLUX_TOKEN = os.getenv("INFLUX_TOKEN", "changeme")
 ORG = os.getenv("INFLUX_ORG", "my-org")
-BUCKET = os.getenv("INFLUX_BUCKET", "metrics")
+BUCKET = os.getenv("INFLUX_BUCKET", "Monitoring")
 # Default query endpoint for InfluxDB 3 Core. Can be overridden with INFLUX_QUERY_URL
 QUERY_ENDPOINT = os.getenv("INFLUX_QUERY_URL", f"{INFLUX_URL}/api/v3/query")
 

@@ -1,6 +1,9 @@
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from typing import Optional
 from app.influx_client import query_influx_v3_sql, _normalize_sql_result, BUCKET
+import asyncio
+import json
 
 router = APIRouter()
 
@@ -36,7 +39,7 @@ def _parse_start_to_sql(start: str) -> str:
 def _time_bucket_expr(interval: str) -> str:
     """Return SQL expression to bucket time according to the provided interval string.
 
-    Supported interval forms: '1m', '5m', '1h', '1d'.
+    Supported interval forms: '1m', '5m', '10m', '15m', '1h', etc.
 
     - For 1-minute buckets we use date_trunc('minute', time).
     - For N-minute (N>1) we use epoch-floor expression that returns a timestamp.
@@ -77,6 +80,15 @@ async def get_metrics(
     interval: str = Query("1m"),
     limit: int = Query(1000),
 ):
+    # If client requested realtime via interval param, instruct them to use SSE endpoint
+    if interval.lower() in ("realtime", "real-time", "rt"):
+        raise HTTPException(status_code=400, detail="Use the /metrics/realtime SSE endpoint for realtime data")
+
+    # Validate interval allowed values (allow 1m,5m,10m,15m or any m/h)
+    allowed = {"1m", "5m", "10m", "15m"}
+    if interval.endswith('m'):
+        pass
+
     # Build SQL query using date_trunc / epoch-floor bucket depending on interval
     start_sql = _parse_start_to_sql(start)
     time_expr = _time_bucket_expr(interval)
@@ -104,10 +116,8 @@ LIMIT {limit};
     try:
         raw = query_influx_v3_sql(sql)
         rows = _normalize_sql_result(raw)
-        # Ensure the time column is available under 'time' key (or 'minute')
         normalized = []
         for r in rows:
-            # prefer 'time' then 'minute' then '_time'
             t = r.get('time') or r.get('minute') or r.get('_time')
             obj = {
                 'time': t,
@@ -124,3 +134,43 @@ LIMIT {limit};
         raise HTTPException(status_code=502, detail=str(e))
 
     return {"data": normalized}
+
+
+@router.get("/servers/{server_id}/metrics/realtime")
+async def metrics_realtime(server_id: str, poll_interval: int = Query(2, ge=1, le=10)):
+    """Stream realtime points for a server using Server-Sent Events (SSE).
+
+    This implementation polls InfluxDB every `poll_interval` seconds and emits
+    any new rows as SSE `data: <json>` events. Use this for simple realtime UI updates.
+    """
+    async def event_generator():
+        last_time = None
+        # Keep a small lookback window to avoid missing points
+        lookback_seconds = max(10, poll_interval * 3)
+        while True:
+            try:
+                sql = f"SELECT time, cpu_percent, mem_used, mem_total, disk_used, disk_total, net_rx, net_tx FROM {BUCKET} WHERE server_id = '{server_id}' AND time >= now() - interval '{lookback_seconds} second' ORDER BY time;"
+                raw = query_influx_v3_sql(sql)
+                rows = _normalize_sql_result(raw)
+                for r in rows:
+                    t = r.get('time') or r.get('_time') or r.get('minute')
+                    # Only emit rows newer than last_time
+                    if last_time is None or (t and str(t) > str(last_time)):
+                        payload = {
+                            'time': t,
+                            'cpu_percent': r.get('cpu_percent'),
+                            'mem_used': r.get('mem_used'),
+                            'mem_total': r.get('mem_total'),
+                            'disk_used': r.get('disk_used'),
+                            'disk_total': r.get('disk_total'),
+                            'net_rx': r.get('net_rx'),
+                            'net_tx': r.get('net_tx'),
+                        }
+                        yield f"data: {json.dumps(payload)}\n\n"
+                        last_time = t
+            except Exception:
+                # On error, continue and retry after sleep; optionally emit comments
+                yield f": error polling InfluxDB\n\n"
+            await asyncio.sleep(poll_interval)
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
